@@ -50,6 +50,11 @@ constexpr int kXtbMaxEvaluations = 500;
 
 // Interactive accuracy adaptation (tunable).
 constexpr double kXtbInteractiveAccuracy = 0.1;
+// Design D1 (task 1.1): base of the drag-time SCF iteration budget. The actual
+// interactive cap is 20 + 2*numAtoms, so it scales with the molecule's atom
+// count (~62 at 21 atoms, 26 at water) and a moderate pull on a mid-size
+// molecule converges the SCF within the budget instead of tripping the
+// failed-evaluation containment path.
 constexpr int kXtbInteractiveMaxIter = 20;
 // Design D6 (task 5.7 tuning): during an active drag, a tick may run up to
 // this many L-BFGS iterations (each at the interactive SCF budget) so the
@@ -622,7 +627,12 @@ double XtbEngine::evaluateOnce(const std::vector<double>& coords,
     QMutexLocker locker(&m_stateMutex);
     di = m_draggedIndex;
     accuracy = m_currentAccuracy;
-    maxIter = m_interactive ? kXtbInteractiveMaxIter : kXtbDefaultMaxIter;
+    // Design D1 (task 1.1): the drag-time (interactive) SCF budget scales with
+    // the molecule's atom count. A converged SCF stops at convergence, so a
+    // larger cap only lengthens the worst case, never the typical case.
+    maxIter = m_interactive
+      ? (kXtbInteractiveMaxIter + 2 * static_cast<int>(m_numbers.size()))
+      : kXtbDefaultMaxIter;
     // Design D3: the fresh phase's first evaluation after a drag release is
     // attempted once at an elevated SCF iteration budget (2x the steady-state
     // budget), so a strained-but-recoverable released geometry converges into

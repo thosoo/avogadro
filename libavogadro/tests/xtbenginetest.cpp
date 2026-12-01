@@ -13,6 +13,7 @@
 #include <QSignalSpy>
 #include <QTimer>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -31,6 +32,7 @@ static Molecule* makeMoleculeFrom(const std::vector<int>& numbers,
                                   const std::vector<double>& positionsAng);
 static Molecule* makeWaterMolecule();
 static Molecule* makeDistortedWaterMolecule();
+static Molecule* makeBiphenylpyridineMolecule();
 
 class XtbEngineTest : public QObject
 {
@@ -88,6 +90,7 @@ private slots:
   void sessionProjectionBlocksH2WithoutDrag();
   void convergedSessionResumesOnAtomAddition();
   void restartAfterConvergenceConverges();
+  void midSizeDragPullEvaluatesWithoutScfFailure();
 };
 
 // Water geometry in angstrom: O at origin, H1 at (0,0,1.0), H2 at (0,0.1,-1.0).
@@ -810,6 +813,112 @@ static Molecule* makeMetalComplexMolecule()
   for (int i = 1; i <= 6; ++i) {
     mol->addBond(0, i, 1);
   }
+  return mol;
+}
+
+// A planar ~30-atom 2-(4-biphenylyl)pyridine analog (C16H13N) standing in for
+// a larger mid-size drag molecule: a pyridine ring, a phenyl ring, and a second
+// phenyl ring in a line, all in the z=0 plane as regular hexagons
+// (circumradius 1.4 A, C-H 1.09 A). The 2-phenylpyridine molecule is only 21
+// atoms; its drag-time SCF-difficulty cliff is a narrow knife edge at ~12 A of
+// out-of-plane pull, so the regression at the user's scale uses this larger
+// analog whose strained drag needs a much wider band of SCF iterations (fails
+// at the fixed 20, converges within the 20 + 2*numAtoms = 80 budget).
+static Molecule* makeBiphenylpyridineMolecule()
+{
+  auto hex = [](double cx, double cy, double r, double deg) -> Eigen::Vector3d {
+    const double rad = deg * M_PI / 180.0;
+    return Eigen::Vector3d(cx + r * cos(rad), cy + r * sin(rad), 0.0);
+  };
+  std::vector<int> numbers;
+  std::vector<double> pos;
+  auto add = [&](const Eigen::Vector3d& p, int z) {
+    numbers.push_back(z);
+    pos.push_back(p.x());
+    pos.push_back(p.y());
+    pos.push_back(p.z());
+  };
+
+  // Pyridine ring centered at origin (N at 90 deg).
+  add(hex(0.0, 0.0, 1.4, 90), 7);   // 0 N
+  add(hex(0.0, 0.0, 1.4, 30), 6);   // 1 C2
+  add(hex(0.0, 0.0, 1.4, -30), 6);  // 2 C3
+  add(hex(0.0, 0.0, 1.4, -90), 6);  // 3 C4
+  add(hex(0.0, 0.0, 1.4, -150), 6); // 4 C5
+  add(hex(0.0, 0.0, 1.4, 150), 6);  // 5 C6
+
+  // Phenyl ring 1 centered at (3.6372, 2.1); C7 at 210 deg (closest to C2).
+  const double pc1x = 3.6372, pc1y = 2.1;
+  add(hex(pc1x, pc1y, 1.4, 210), 6); // 6 C7 (ipso, bonded to C2)
+  add(hex(pc1x, pc1y, 1.4, 270), 6); // 7 C8
+  add(hex(pc1x, pc1y, 1.4, 330), 6); // 8 C9
+  add(hex(pc1x, pc1y, 1.4, 30), 6);  // 9 C10
+  add(hex(pc1x, pc1y, 1.4, 90), 6);  // 10 C11
+  add(hex(pc1x, pc1y, 1.4, 150), 6); // 11 C12
+
+  // Phenyl ring 2 centered at (6.062, 3.5); C10 (index 9) at 210 deg, shared.
+  const double pc2x = 6.062, pc2y = 3.5;
+  add(hex(pc2x, pc2y, 1.4, 270), 6); // 12 C13
+  add(hex(pc2x, pc2y, 1.4, 330), 6); // 13 C14
+  add(hex(pc2x, pc2y, 1.4, 30), 6);  // 14 C15
+  add(hex(pc2x, pc2y, 1.4, 90), 6);  // 15 C16
+  add(hex(pc2x, pc2y, 1.4, 150), 6); // 16 C17
+
+  // Pyridine hydrogens (outward radial from the pyridine center).
+  add(hex(0.0, 0.0, 2.49, -30), 1);   // 17 H on C3
+  add(hex(0.0, 0.0, 2.49, -90), 1);   // 18 H on C4
+  add(hex(0.0, 0.0, 2.49, -150), 1);  // 19 H on C5
+  add(hex(0.0, 0.0, 2.49, 150), 1);   // 20 H on C6
+  // Phenyl 1 hydrogens (outward radial from the phenyl 1 center).
+  add(hex(pc1x, pc1y, 2.49, 270), 1); // 21 H on C8
+  add(hex(pc1x, pc1y, 2.49, 330), 1); // 22 H on C9
+  add(hex(pc1x, pc1y, 2.49, 90), 1);  // 23 H on C11
+  add(hex(pc1x, pc1y, 2.49, 150), 1); // 24 H on C12
+  // Phenyl 2 hydrogens (outward radial from the phenyl 2 center).
+  add(hex(pc2x, pc2y, 2.49, 270), 1); // 25 H on C13
+  add(hex(pc2x, pc2y, 2.49, 330), 1); // 26 H on C14
+  add(hex(pc2x, pc2y, 2.49, 30), 1);  // 27 H on C15
+  add(hex(pc2x, pc2y, 2.49, 90), 1);  // 28 H on C16
+  add(hex(pc2x, pc2y, 2.49, 150), 1); // 29 H on C17
+
+  Molecule* mol = makeMoleculeFrom(numbers, pos);
+  // pyridine ring
+  mol->addBond(0, 1, 1);  // N-C2
+  mol->addBond(1, 2, 1);  // C2-C3
+  mol->addBond(2, 3, 1);  // C3-C4
+  mol->addBond(3, 4, 1);  // C4-C5
+  mol->addBond(4, 5, 1);  // C5-C6
+  mol->addBond(5, 0, 1);  // C6-N
+  // phenyl 1
+  mol->addBond(6, 7, 1);  // C7-C8
+  mol->addBond(7, 8, 1);  // C8-C9
+  mol->addBond(8, 9, 1);  // C9-C10
+  mol->addBond(9, 10, 1); // C10-C11
+  mol->addBond(10, 11, 1); // C11-C12
+  mol->addBond(11, 6, 1);  // C12-C7
+  // phenyl 2 (shares C10)
+  mol->addBond(9, 12, 1); // C10-C13
+  mol->addBond(12, 13, 1); // C13-C14
+  mol->addBond(13, 14, 1); // C14-C15
+  mol->addBond(14, 15, 1); // C15-C16
+  mol->addBond(15, 16, 1); // C16-C17
+  mol->addBond(16, 9, 1);  // C17-C10
+  // attachment
+  mol->addBond(1, 6, 1);  // C2-C7
+  // C-H bonds
+  mol->addBond(2, 17, 1);
+  mol->addBond(3, 18, 1);
+  mol->addBond(4, 19, 1);
+  mol->addBond(5, 20, 1);
+  mol->addBond(7, 21, 1);
+  mol->addBond(8, 22, 1);
+  mol->addBond(10, 23, 1);
+  mol->addBond(11, 24, 1);
+  mol->addBond(12, 25, 1);
+  mol->addBond(13, 26, 1);
+  mol->addBond(14, 27, 1);
+  mol->addBond(15, 28, 1);
+  mol->addBond(16, 29, 1);
   return mol;
 }
 
@@ -2593,6 +2702,109 @@ void XtbEngineTest::restartAfterConvergenceConverges()
   QTRY_VERIFY_WITH_TIMEOUT(convergedSpy.count() >= 1, 60000);
   tickTimer.stop();
 
+  engine.stop();
+  engine.wait(10000);
+  delete mol;
+}
+
+// Regression at the user's scale (design D3): a single-atom pull on a ~30-atom
+// 2-(4-biphenylyl)pyridine analog must evaluate without SCF failures under the
+// atom-scaled interactive budget, and the neighborhood must relax toward the
+// pulled atom (bounded relaxation). Follows the GUI-path pattern of the other
+// drag tests: pointer authored via live-molecule writes + requestTick().
+//
+// The pulled carbon is the ipso carbon (C7), bonded into both rings. Pulling it
+// far out of the molecular plane strains all three of its bonds past what the
+// bond-graph projection can fully clamp (the ring neighbors are themselves
+// constrained, so they cannot follow the pull), leaving a drag-time singlepoint
+// geometry that is SCF-awkward at a fixed 20 iterations but converges within the
+// 20 + 2*numAtoms interactive budget. A gentler 1-2 A pull is fully clamped by
+// the projection and converges even at 20 iterations, so the regression uses a
+// pull that actually exercises the budget. The 21-atom 2-phenylpyridine
+// molecule's drag-time SCF-difficulty cliff is a narrow knife edge at ~12 A of
+// out-of-plane pull (only the 12 A pull is awkward, and it is borderline), so
+// this larger analog is used: its strained drag reliably needs more than 20
+// SCF iterations (fails deterministically at the reverted budget of 20) yet
+// converges within the 20 + 2*30 = 80 interactive budget, giving a wide
+// discriminating band instead of the knife edge. With the budget reverted to 20
+// the session freezes (the drag-time SCF repeatedly fails) and the test fails;
+// with the atom-scaled budget the drag keeps evaluating and relaxes the
+// neighborhood.
+void XtbEngineTest::midSizeDragPullEvaluatesWithoutScfFailure()
+{
+  if (!XtbApi::isAvailable()) {
+    QSKIP("xTB runtime library not available");
+  }
+  Molecule* mol = makeBiphenylpyridineMolecule();
+  XtbEngine engine;
+  QVERIFY(engine.setupFromMolecule(mol, /*method=*/1, /*level=*/4,
+                                   /*threads=*/0));
+
+  int progressCount = 0;
+  int failCount = 0;
+  QObject::connect(&engine, &XtbEngine::progress,
+                   [&](int, int, double) { ++progressCount; });
+  QObject::connect(&engine, &XtbEngine::evaluationFailed,
+                   [&](const QString&) { ++failCount; });
+
+  // The ipso carbon (C7) is bonded to C2 (pyridine ring) and to C8/C12
+  // (phenyl ring). Pulling it far out of the molecular plane strains all
+  // three bonds beyond what the bond-graph projection can fully clamp (the
+  // ring neighbors are themselves constrained), so the drag-time singlepoint
+  // is SCF-awkward at a fixed 20 iterations but converges within the
+  // 20 + 2*numAtoms interactive budget. This is the user-reported
+  // 2-phenylpyridine freeze class.
+  const int pulledIndex = 6;  // C7, ipso carbon
+  const int neighborIndex = 7; // C8, bonded to C7
+  const Eigen::Vector3d pulledPos = *mol->atoms().at(pulledIndex)->pos();
+
+  const Eigen::Vector3d pullTarget = pulledPos + Eigen::Vector3d(0.0, 0.0, 12.0);
+
+  auto neighborDistance = [&]() -> double {
+    QReadLocker locker(mol->lock());
+    return (*mol->atoms().at(neighborIndex)->pos()
+            - *mol->atoms().at(pulledIndex)->pos())
+      .norm();
+  };
+
+  bool grabbing = false;
+  engine.start(QThread::LowPriority);
+  QTimer tickTimer;
+  QObject::connect(&tickTimer, &QTimer::timeout, [&]() {
+    engine.requestTick();
+    if (grabbing) {
+      // Pointer authority (design D3): keep the dragged atom at the pulled
+      // position so the worker's re-baseline reads it every tick.
+      QWriteLocker locker(mol->lock());
+      mol->atoms().at(pulledIndex)->setPos(pullTarget);
+    }
+  });
+  tickTimer.start(30);
+
+  // Establish a relaxed baseline. 15 s (was 5 s) for two GFN2 30-atom SCFs: the
+  // suite widens such gates for cold-run/CI-load flakes (see the comment at
+  // 383-387), and a 30-atom SCF is slower than the small-molecule baselines the
+  // other tests establish.
+  QTRY_VERIFY_WITH_TIMEOUT(progressCount >= 2, 15000);
+
+  // Grab and pull the ipso carbon far out of the molecular plane.
+  engine.setDraggedAtom(pulledIndex);
+  {
+    QWriteLocker locker(mol->lock());
+    mol->atoms().at(pulledIndex)->setPos(pullTarget);
+  }
+  grabbing = true;
+  const double distAtGrab = neighborDistance();
+  const int progressAtGrab = progressCount;
+
+  // Hold the pull. Under the atom-scaled budget the drag must keep evaluating
+  // (the session does not freeze), the neighbor must relax toward the pulled
+  // atom (bounded relaxation), and no evaluation may be reported as failed.
+  QTRY_VERIFY_WITH_TIMEOUT(neighborDistance() < distAtGrab - 0.1, 60000);
+  QTRY_VERIFY_WITH_TIMEOUT(progressCount >= progressAtGrab + 8, 60000);
+  QCOMPARE(failCount, 0);
+
+  tickTimer.stop();
   engine.stop();
   engine.wait(10000);
   delete mol;

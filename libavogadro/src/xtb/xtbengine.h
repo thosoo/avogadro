@@ -123,7 +123,7 @@ public:
   /// Toggle interactive (drag) accuracy adaptation.
   void setInteractive(bool interactive);
 
-  /// The currently applied xTB accuracy (0.2 interactive, 1.0 full).
+  /// The currently applied xTB accuracy (0.1 interactive, 1.0 full).
   double currentAccuracy() const;
 
   /// Copy the latest published coordinates (bohr) into @p out. Returns false
