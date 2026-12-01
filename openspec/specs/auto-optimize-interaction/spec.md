@@ -469,8 +469,10 @@ within documented tolerances of the known gas-phase geometry.
 ### Requirement: Interactive performance adapts to interaction state
 During an xTB session, evaluation quality SHALL adapt to the user's interaction: while
 an atom is being dragged, the backend SHALL evaluate singlepoints at reduced accuracy
-with a bounded self-consistent-field iteration count so the pulled structure relaxes
-responsively; when the drag ends, the backend SHALL restore its full-quality accuracy
+with a bounded self-consistent-field iteration count that scales with the molecule's
+atom count, so the pulled structure relaxes responsively and drag-time evaluations on
+mid-size molecules converge instead of tripping the failed-evaluation containment
+path; when the drag ends, the backend SHALL restore its full-quality accuracy
 and iteration settings before subsequent ticks. While a drag is in flight, the session
 SHALL NOT enter an idle state: neither the convergence idle (the convergence threshold
 being reached on the drag-masked gradient) nor the evaluation-cap idle SHALL stop
@@ -494,6 +496,18 @@ large enough that a single evaluation is slow.
 - **THEN** during the drag the surrounding structure visibly relaxes around the
   pulled atom without multi-second stalls, and after release the session continues
   evaluating at full quality (energies converge per the convergence requirement)
+
+#### Scenario: A moderate pull on a mid-size molecule evaluates without SCF failures
+- **WHEN** the user grabs an atom of a mid-size molecule (for example the
+  ~30-atom 2-(4-biphenylyl)pyridine analog, or a roughly twenty-atom
+  2-phenylpyridine) in a running GFN2-xTB session and pulls it far enough that
+  the strain on its bonds exceeds what the bond-graph projection can fully clamp
+  (the ring neighbors are themselves constrained and cannot follow the pull),
+  holding and moving the pointer there while the session ticks
+- **THEN** the drag-time evaluations converge the SCF within the atom-scaled
+  iteration budget: no evaluation is reported as failed, the neighborhood keeps
+  relaxing around the pull, and the failed-evaluation containment latch (deferred or
+  engaged) is not reached during the pull
 
 #### Scenario: Holding a stretched pull does not idle the session
 - **WHEN** the user grabs an atom in a running xTB session, pulls it to a stretched
