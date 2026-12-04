@@ -3028,26 +3028,26 @@ void XtbEngineTest::dragFailureRetryBoundedPerTick()
            << "retries:" << retries << "maxRetriesPerTick:" << maxRetriesPerTick;
   // The elevated retry is bounded to at most one per worker tick (design D3),
   // so a multi-failure tick (several failed trial evaluations within one
-  // pass) shares a single recreate cycle. This is the falsifiable invariant:
-  // if the m_retryUsedThisPass gate is removed, every failed evaluation pays
-  // its own destroy/recreate + cold full-accuracy SCF, so a tick carrying
-  // multiple failures drives maxRetriesPerTick() above 1 and this assertion
-  // fails. (The weak `retries <= failures` is true by construction — every
-  // retry is triggered by a recorded failure — so it cannot detect gate
-  // removal; the per-tick cap is the discriminating check.)
+  // pass) shares a single recreate cycle. This is the falsifiable per-tick
+  // cap: if the m_retryUsedThisPass gate is removed, every failed evaluation
+  // pays its own destroy/recreate + cold full-accuracy SCF, so a tick
+  // carrying multiple failures drives maxRetriesPerTick() above 1 and this
+  // assertion fails. It is platform-invariant (the retry's own singlepoint
+  // failure counts as a failure, not a separate retry, so the cap stays 1 on
+  // every runner).
   QVERIFY(maxRetriesPerTick <= 1);
   // The drag must have genuinely failed and retried for the test to be
   // meaningful.
   QVERIFY(failures > 0);
   QVERIFY(retries > 0);
-  // Strictly fewer retries than failures. This is falsifiable where the old
-  // `retries <= failures` was not: it holds only when some failures are NOT
-  // retried, which is exactly the gate's contract (the 2nd+ failures in a
-  // multi-failure tick share the single per-tick retry). If every failure
-  // paid its own recreate cycle (the pre-fix retry storm, or a removed
-  // m_retryUsedThisPass gate driving multiple retries in one tick), retries
-  // would equal failures and this assertion would fail.
-  QVERIFY(retries < failures);
+  // Retries can never exceed failures: every retry is triggered by a recorded
+  // failure. This is the platform-invariant sanity bound. (The strict
+  // `retries < failures` is NOT used here: it requires a multi-failure tick
+  // where the 2nd+ failures share the single per-tick retry, which a slower
+  // runner may not produce — it may evaluate exactly one failure per tick,
+  // giving retries == failures while the gate is still correctly present. The
+  // discriminating check is maxRetriesPerTick() <= 1 above.)
+  QVERIFY(retries <= failures);
 
   tickTimer.stop();
   engine.stop();
