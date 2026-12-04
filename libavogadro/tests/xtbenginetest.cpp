@@ -2823,6 +2823,18 @@ void XtbEngineTest::restartAfterConvergenceConverges()
   QTRY_VERIFY_WITH_TIMEOUT(convergedSpy.count() >= 1, 60000);
   tickTimer.stop();
 
+  // Escalation instrumentation (trajectory-difference hypothesis): if session
+  // 1 had ANY failed evaluation (retry-recovered or not), the line-search
+  // change (stop at the first non-finite trial) altered the optimization
+  // trajectory and landed on a restart geometry where the SCF is more likely
+  // to fail. A zero count here means session 1 ran clean and the restart SCF
+  // non-convergence is an environmental (load-dependent) flake, not a
+  // regression from the change.
+  const int session1Failures = engine.evaluationFailureCount();
+  qDebug() << "restartAfterConvergenceConverges session1 evaluation failures:"
+           << session1Failures;
+  QVERIFY(session1Failures == 0);
+
   // Stop.
   engine.stop();
   engine.wait(10000);
