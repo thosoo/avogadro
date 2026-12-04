@@ -2820,7 +2820,12 @@ void XtbEngineTest::restartAfterConvergenceConverges()
   QObject::connect(&tickTimer, &QTimer::timeout,
                    [&]() { engine.requestTick(); });
   tickTimer.start(30);
-  QTRY_VERIFY_WITH_TIMEOUT(convergedSpy.count() >= 1, 60000);
+  // The wall-clock budget is a test-harness knob sized for the evaluation
+  // count, not a physics parameter: the FeN6 session converges within its
+  // evaluation budget but a slow CI VM (~5.8x slower than the fast VM) can
+  // exceed 60s wall-clock while executing the identical evaluation sequence.
+  // A generous budget keeps the test green on fast and slow VMs alike.
+  QTRY_VERIFY_WITH_TIMEOUT(convergedSpy.count() >= 1, 300000);
   tickTimer.stop();
 
   // Escalation instrumentation (trajectory-difference hypothesis): if session
@@ -2848,7 +2853,7 @@ void XtbEngineTest::restartAfterConvergenceConverges()
 
   // The restarted session starts from a geometry the first session already
   // minimized; it must report converged (and not keep optimizing).
-  QTRY_VERIFY_WITH_TIMEOUT(convergedSpy.count() >= 1, 60000);
+  QTRY_VERIFY_WITH_TIMEOUT(convergedSpy.count() >= 1, 300000);
   tickTimer.stop();
 
   engine.stop();
