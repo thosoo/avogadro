@@ -3023,19 +3023,31 @@ void XtbEngineTest::dragFailureRetryBoundedPerTick()
 
   const int failures = engine.evaluationFailureCount();
   const int retries = engine.elevatedRetryCount();
-  // The retry is bounded to one per tick: it can never exceed the failure
-  // count (every retry is triggered by a failure). This is the core invariant
-  // and holds on every platform. The strict inequality (retries < failures)
-  // additionally holds when a single tick carries multiple failed
-  // evaluations (a multi-step drag catch-up shares one retry across its
-  // failures); whether such a multi-failure tick occurs depends on the tick
-  // cadence vs. the evaluation rate, so it is NOT guaranteed on every runner
-  // (a slower Windows runner may evaluate one failure per tick, giving
-  // retries == failures). The retry count is therefore asserted to stay at or
-  // below the failure count — which itself is bounded by the drag's
-  // evaluation count — far below the pre-fix line-search storm (which could
-  // reach ~20 retries per step).
-  QVERIFY(retries <= failures);
+  const int maxRetriesPerTick = engine.maxRetriesPerTick();
+  qDebug() << "dragFailureRetryBoundedPerTick failures:" << failures
+           << "retries:" << retries << "maxRetriesPerTick:" << maxRetriesPerTick;
+  // The elevated retry is bounded to at most one per worker tick (design D3),
+  // so a multi-failure tick (several failed trial evaluations within one
+  // pass) shares a single recreate cycle. This is the falsifiable invariant:
+  // if the m_retryUsedThisPass gate is removed, every failed evaluation pays
+  // its own destroy/recreate + cold full-accuracy SCF, so a tick carrying
+  // multiple failures drives maxRetriesPerTick() above 1 and this assertion
+  // fails. (The weak `retries <= failures` is true by construction — every
+  // retry is triggered by a recorded failure — so it cannot detect gate
+  // removal; the per-tick cap is the discriminating check.)
+  QVERIFY(maxRetriesPerTick <= 1);
+  // The drag must have genuinely failed and retried for the test to be
+  // meaningful.
+  QVERIFY(failures > 0);
+  QVERIFY(retries > 0);
+  // Strictly fewer retries than failures. This is falsifiable where the old
+  // `retries <= failures` was not: it holds only when some failures are NOT
+  // retried, which is exactly the gate's contract (the 2nd+ failures in a
+  // multi-failure tick share the single per-tick retry). If every failure
+  // paid its own recreate cycle (the pre-fix retry storm, or a removed
+  // m_retryUsedThisPass gate driving multiple retries in one tick), retries
+  // would equal failures and this assertion would fail.
+  QVERIFY(retries < failures);
 
   tickTimer.stop();
   engine.stop();
@@ -3096,7 +3108,6 @@ void XtbEngineTest::dragFailureCountPublishedAndResets()
   QTRY_VERIFY_WITH_TIMEOUT(engine.evaluationFailureCount() > 0, 60000);
   QTRY_VERIFY_WITH_TIMEOUT(progressCount >= progressAtGrab + 8, 60000);
   QVERIFY(engine.evaluationFailureCount() > 0);
-  QVERIFY(engine.elevatedRetryCount() >= 0);
 
   // A fresh press (new drag) clears the count: the value is reset at the drag
   // boundary (the engine emits a zero transition), so the next drag starts

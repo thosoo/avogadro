@@ -141,6 +141,14 @@ public:
   /// failing drag does not storm the recreate cycle. Guarded by m_stateMutex.
   int elevatedRetryCount() const;
 
+  /// The maximum number of elevated retries performed within any single worker
+  /// tick (pass) since the session started (design D3). The per-tick bound
+  /// (m_retryUsedThisPass) guarantees this is at most 1; a falsifiable test
+  /// asserts `maxRetriesPerTick() <= 1` so removing that gate (every failed
+  /// evaluation re-paying the recreate cycle) drives it above 1 on a
+  /// multi-failure tick. Guarded by m_stateMutex.
+  int maxRetriesPerTick() const;
+
   /// Copy the latest published coordinates (bohr) into @p out. Returns false
   /// when nothing new is available; consumes the "new" flag on success.
   bool takeLatestCoords(std::vector<double>& out);
@@ -413,6 +421,17 @@ private:
   // for test assertions that the recreate cycle is bounded to one per tick.
   // Guarded by m_stateMutex.
   int m_elevatedRetryCount;
+  // Design D3: elevated retries performed in the CURRENT worker pass (tick).
+  // Reset to 0 at the top of each pass alongside m_retryUsedThisPass. The
+  // per-tick gate guarantees this stays <= 1; tracking it lets a falsifiable
+  // test assert the per-tick bound via maxRetriesPerTick(). Worker-owned only
+  // (no mutex).
+  int m_retriesThisPass;
+  // Design D3: the maximum value m_retriesThisPass has reached across passes
+  // since the session started. At most 1 when the per-tick gate is present;
+  // > 1 if the gate is removed and a tick carries multiple failed evaluations.
+  // Guarded by m_stateMutex.
+  int m_maxRetriesPerTick;
   // Test-only failure-injection seam (design D9d): m_testFailingTicks lists
   // the 0-based worker tick indices treated as failed evaluations, and
   // m_testTickCounter is the running tick count. m_testInjectFail is set for

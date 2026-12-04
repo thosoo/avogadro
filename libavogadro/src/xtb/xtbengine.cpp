@@ -168,6 +168,8 @@ XtbEngine::XtbEngine(QObject* parent)
   , m_passEvalFailures(0)
   , m_retryUsedThisPass(false)
   , m_elevatedRetryCount(0)
+  , m_retriesThisPass(0)
+  , m_maxRetriesPerTick(0)
   , m_setupBroken(false)
 {
 }
@@ -233,6 +235,8 @@ bool XtbEngine::setup(const std::vector<int>& atomicNumbers,
   m_passEvalFailures = 0;
   m_retryUsedThisPass = false;
   m_elevatedRetryCount = 0;
+  m_retriesThisPass = 0;
+  m_maxRetriesPerTick = 0;
   // A fresh session must not inherit the stop flag from a previous one; reset
   // it here so a re-setup after quiescing starts cleanly (not immediately
   // exiting run() because the prior stop() left the flag set).
@@ -483,6 +487,12 @@ int XtbEngine::elevatedRetryCount() const
 {
   QMutexLocker locker(&m_stateMutex);
   return m_elevatedRetryCount;
+}
+
+int XtbEngine::maxRetriesPerTick() const
+{
+  QMutexLocker locker(&m_stateMutex);
+  return m_maxRetriesPerTick;
 }
 
 bool XtbEngine::takeLatestCoords(std::vector<double>& out)
@@ -747,6 +757,10 @@ double XtbEngine::evaluateOnce(const std::vector<double>& coords,
           {
             QMutexLocker locker(&m_stateMutex);
             ++m_elevatedRetryCount;
+            ++m_retriesThisPass;
+            if (m_retriesThisPass > m_maxRetriesPerTick) {
+              m_maxRetriesPerTick = m_retriesThisPass;
+            }
           }
           XtbApi::xtb_setAccuracy()(m_env, m_calc, kXtbDefaultAccuracy);
           XtbApi::xtb_setMaxIter()(m_env, m_calc, kXtbReleaseMaxIter);
@@ -1631,6 +1645,7 @@ void XtbEngine::run()
       // pass, so a tick is allowed at most one elevated retry regardless of
       // how many trial evaluations it runs.
       m_retryUsedThisPass = false;
+      m_retriesThisPass = 0;
       // Test-only failure-injection seam (design D9d): if this tick's index is
       // in the test pattern, treat the tick as a failed evaluation without
       // touching the xTB library — set the non-finite path (NaN energy +
