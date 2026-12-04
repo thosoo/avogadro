@@ -126,6 +126,21 @@ public:
   /// The currently applied xTB accuracy (0.1 interactive, 1.0 full).
   double currentAccuracy() const;
 
+  /// The number of failed singlepoint evaluations recorded since the current
+  /// phase began, INCLUDING failures the same-tick elevated retry recovered
+  /// (design D2). A retry-recovered failure is no longer invisible to
+  /// containment. Reset is tick-granular: a worker pass containing zero failed
+  /// evaluations resets it, and a pointer-authored move resets it too. Headless
+  /// tests assert on it (a clean water session stays at 0); the tool shows it
+  /// in the HUD while nonzero.
+  int evaluationFailureCount() const;
+
+  /// The number of elevated retries (the worker-side destroy/recreate + cold
+  /// full-accuracy SCF recovery) performed since the session started (design
+  /// D3). Bounded to at most one per worker tick, so tests can assert that a
+  /// failing drag does not storm the recreate cycle. Guarded by m_stateMutex.
+  int elevatedRetryCount() const;
+
   /// Copy the latest published coordinates (bohr) into @p out. Returns false
   /// when nothing new is available; consumes the "new" flag on success.
   bool takeLatestCoords(std::vector<double>& out);
@@ -174,6 +189,10 @@ Q_SIGNALS:
   // Tests use it to assert re-establishment happens exactly once, and the HUD
   // could use it to reset per-session state.
   void sessionReestablished(int atomCount);
+  // Emitted on the worker thread whenever the failed-evaluation count changes
+  // (design D2). The tool reads the value via evaluationFailureCount() and
+  // repaints the HUD status line while it is nonzero.
+  void evaluationFailureCountChanged(int count);
 
 protected:
   void run() override;
@@ -185,6 +204,10 @@ private:
   bool validateElements();
   void applyOmpEnv(int threadsSetting);
   double evaluateOnce(const std::vector<double>& coords, std::vector<double>& grad);
+  // Design D2: record one failed singlepoint evaluation (whether or not the
+  // same-tick elevated retry recovers it). Increments m_evalFailureCount and
+  // emits evaluationFailureCountChanged. Worker thread only.
+  void recordEvaluationFailure();
   // Latches the phase idle-with-failure (D4): sets the failure flag, clears the
   // published-coordinate validity, and emits evaluationFailed(reason). Worker
   // thread only.
@@ -192,6 +215,15 @@ private:
   // Returns true when the phase is latched idle-with-failure (D4). Caller
   // must hold m_stateMutex.
   bool isEvaluationFailedLocked() const;
+  // Design D2: apply the deferred containment latch for the current worker
+  // pass. Consults the per-pass failed-evaluation tally (m_passEvalFailures)
+  // so a retry-recovered failure (finite energy, never a NaN) still counts,
+  // increments m_dragFailCount per failed evaluation, and latches when the
+  // threshold is reached. Returns true when the tick must be skipped (a
+  // deferred unrecovered NaN, or a latched phase); fills @p surfaceReason with
+  // the diagnostic to emit (empty = none). A pass with zero failed evaluations
+  // resets the streak (tick-granular reset). Worker thread only.
+  bool applyDeferredLatch(QString& surfaceReason);
   // Reads the live molecule (when a source is set) under a bounded-retry read
   // lock, copying the current topology fingerprint (atomic numbers), the
   // per-atom positions (A->bohr), and the bond list (flat begin/end atom-index
@@ -358,6 +390,29 @@ private:
   // fixed on a genuinely unconvergeable geometry (the counter reaches the
   // threshold). Guarded by m_stateMutex.
   int m_dragFailCount;
+  // Design D2: total failed singlepoint evaluations in the current phase,
+  // INCLUDING failures the same-tick elevated retry recovered. Feeds the
+  // deferred containment latch (tick-granular reset) and is shown in the
+  // on-screen status while nonzero. Guarded by m_stateMutex.
+  int m_evalFailureCount;
+  // Design D2: number of failed singlepoint evaluations in the CURRENT worker
+  // pass (tick). Reset to 0 at the top of each pass; incremented by
+  // recordEvaluationFailure() and by the test-injection seam. The deferred
+  // containment latch consults this to count retry-recovered failures (which
+  // return finite energy and never reach a NaN check). Worker-owned only (no
+  // mutex): written and read exclusively on the worker thread.
+  int m_passEvalFailures;
+  // Design D3: true when this worker pass has already performed its one
+  // elevated retry (the destroy/recreate + cold full-accuracy SCF recovery).
+  // The run loop clears it at the top of each pass; evaluateOnce() retries
+  // only on the first failed evaluation of a pass, so a line-search storm (or
+  // a multi-step drag catch-up) cannot burn the recreate cycle repeatedly
+  // within one tick. Worker-owned only (no mutex).
+  bool m_retryUsedThisPass;
+  // Design D3: total elevated retries performed since the session started,
+  // for test assertions that the recreate cycle is bounded to one per tick.
+  // Guarded by m_stateMutex.
+  int m_elevatedRetryCount;
   // Test-only failure-injection seam (design D9d): m_testFailingTicks lists
   // the 0-based worker tick indices treated as failed evaluations, and
   // m_testTickCounter is the running tick count. m_testInjectFail is set for

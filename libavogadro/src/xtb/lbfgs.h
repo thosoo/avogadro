@@ -237,6 +237,20 @@ public:
       }
       energyNew = evaluate(newCoords, newGrad);
       ++evals;
+      // Design D1 (retry-storm fix): a failed evaluation — a non-finite
+      // energy, gradient, or coordinate — ends the shrink search for this step
+      // WITHOUT accepting the trial point (the caller keeps the previously
+      // accepted point). Shrinking by 0.5^k barely moves a geometry that is
+      // already trust-capped to 0.25 A, so trial 2 almost certainly fails like
+      // trial 1 while re-paying the same SCF cost; the worst case per step
+      // after a failure is bounded. The single small-step fallback below still
+      // runs once (it is the one shrink that plausibly escapes an awkward
+      // geometry) and is accepted only if its own evaluation succeeds. The
+      // caller observes the failed evaluation through its own funnel (the
+      // engine counts it and routes it to the deferred containment latch).
+      if (!isFiniteResult(energyNew, newGrad)) {
+        break;
+      }
       if (shouldStop(evals)) {
         // Accept this trial point and stop (caller-declared cap).
         coords = newCoords;
@@ -263,6 +277,13 @@ public:
       }
       energyNew = evaluate(newCoords, newGrad);
       ++evals;
+      // Design D1: accept the fallback only when its evaluation succeeded
+      // (finite). A failed fallback leaves the accepted point untouched and
+      // reports step-failed, so a NaN result is never accepted into the
+      // optimizer's energy/gradient state.
+      if (!isFiniteResult(energyNew, newGrad)) {
+        return false;
+      }
       if (shouldStop(evals)) {
         coords = newCoords;
         grad = newGrad;
@@ -302,6 +323,24 @@ public:
     }
     if (shouldStop(evals)) {
       return false;
+    }
+    return true;
+  }
+
+  // Design D1 (retry-storm fix): true when an evaluation produced a usable
+  // result — a finite energy and a fully finite gradient. A non-finite energy
+  // is the engine's failure signal; a non-finite gradient (even with a finite
+  // energy) would poison the (s, y) history and the accepted state, so it is
+  // treated as a failure too.
+  static bool isFiniteResult(double energy, const std::vector<double>& grad)
+  {
+    if (!std::isfinite(energy)) {
+      return false;
+    }
+    for (double g : grad) {
+      if (!std::isfinite(g)) {
+        return false;
+      }
     }
     return true;
   }

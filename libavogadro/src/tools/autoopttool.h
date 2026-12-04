@@ -242,6 +242,7 @@ namespace Avogadro {
       QString                   m_xtbSetupFailedReason;   // failed-setup HUD text
       QString                   m_xtbEvalFailedReason;   // failed-evaluation HUD text
       bool                      m_xtbConverged;   // HUD: last xTB session converged
+      int                       m_xtbEvalFailureCount;   // HUD: drag-scoped failed-evaluation count
 
       std::vector<std::string>  m_forceFieldList;
 
@@ -310,6 +311,7 @@ namespace Avogadro {
       void handleXtbConverged(double finalEnergyHartree);
       void handleXtbSetupFailed(const QString& reason);
       void handleXtbEvaluationFailed(const QString& reason);
+      void handleXtbEvalFailureCountChanged(int count);
       void handleXtbSessionReestablished(int atomCount);
   };
 

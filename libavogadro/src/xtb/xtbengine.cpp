@@ -49,7 +49,21 @@ constexpr double kXtbLevelThresholds[8] = { 5e-3, 1e-3, 8e-4, 5e-4,
 constexpr int kXtbMaxEvaluations = 500;
 
 // Interactive accuracy adaptation (tunable).
-constexpr double kXtbInteractiveAccuracy = 0.1;
+// Design D4 (task 3.1): the interactive (drag-time) accuracy is the same as
+// the steady-state value, 1.0. The previous value 0.1 was INVERTED relative to
+// xtb's own semantics: in the vendored xtb 6.7.1 source the accuracy maps to
+// `scfconv = 1e-6 * acc` and `intcut = 25 - 10*log10(acc)`, so 0.1 means a
+// 10x TIGHTER SCF convergence threshold and an inflated integral cutoff —
+// strictly costlier and stricter during drags, the opposite of "reduced
+// accuracy". Measured on the 21-atom 2-phenylpyridine geometry (xtb 6.6.1 CLI,
+// GFN2): relaxed 11->13 iterations, pulled 19->24, compressed 27->30 — a
+// consistent ~20-30% budget penalty during drags. Setting it to 1.0 satisfies
+// the spec's "no stricter than steady state" exactly; drag-time cost is now
+// bounded by the atom-scaled iteration budget (kXtbInteractiveMaxIter +
+// 2*numAtoms), not by accuracy. The knob stays: a genuinely looser setting
+// (candidate values > 1.0, e.g. 2-3, loosen scfconv/intcut monotonically)
+// could be revisited if the measurement task shows the budget is too tight.
+constexpr double kXtbInteractiveAccuracy = 1.0;
 // Design D1 (task 1.1): base of the drag-time SCF iteration budget. The actual
 // interactive cap is 20 + 2*numAtoms, so it scales with the molecule's atom
 // count (~62 at 21 atoms, 26 at water) and a moderate pull on a mid-size
@@ -150,6 +164,10 @@ XtbEngine::XtbEngine(QObject* parent)
   , m_quiesced(false)
   , m_evalFailed(false)
   , m_dragFailCount(0)
+  , m_evalFailureCount(0)
+  , m_passEvalFailures(0)
+  , m_retryUsedThisPass(false)
+  , m_elevatedRetryCount(0)
   , m_setupBroken(false)
 {
 }
@@ -207,6 +225,14 @@ bool XtbEngine::setup(const std::vector<int>& atomicNumbers,
   m_evalFailed = false;
   m_evalFailureReason.clear();
   m_setupBroken = false;
+  // A fresh session starts with a clean failed-evaluation count (design D2);
+  // the count is reset tick-granularly on a zero-failure pass, and by a
+  // pointer-authored move, but a new session must not inherit a prior phase's
+  // tally.
+  m_evalFailureCount = 0;
+  m_passEvalFailures = 0;
+  m_retryUsedThisPass = false;
+  m_elevatedRetryCount = 0;
   // A fresh session must not inherit the stop flag from a previous one; reset
   // it here so a re-setup after quiescing starts cleanly (not immediately
   // exiting run() because the prior stop() left the flag set).
@@ -360,6 +386,11 @@ void XtbEngine::setDraggedAtom(int index)
     m_releaseElevatedIter = false;
     // Design D9 (deferred-latch): a fresh press starts a fresh failure streak.
     m_dragFailCount = 0;
+    // Design D5 (task 4.1): the HUD failure count is scoped to the active
+    // drag, so a fresh press starts it from zero (the previous drag's count is
+    // not carried into this one).
+    m_evalFailureCount = 0;
+    emit evaluationFailureCountChanged(0);
     resumeOptimizationLocked();
   }
   else {
@@ -375,7 +406,13 @@ void XtbEngine::setDraggedAtom(int index)
     // Design D9 (deferred-latch): a release ends the failure streak; the
     // release-path evaluation latches immediately on failure (D4 unchanged).
     m_dragFailCount = 0;
+    // Design D5 (task 4.1): the HUD failure count is scoped to the active
+    // drag, so a release clears it (the next drag starts from zero). The
+    // reset is emitted so the tool repaints the status line with the cleared
+    // count; the count itself is read via evaluationFailureCount().
+    m_evalFailureCount = 0;
     resetPhaseLocked();
+    emit evaluationFailureCountChanged(0);
   }
 }
 
@@ -434,6 +471,18 @@ double XtbEngine::currentAccuracy() const
 {
   QMutexLocker locker(&m_stateMutex);
   return m_currentAccuracy;
+}
+
+int XtbEngine::evaluationFailureCount() const
+{
+  QMutexLocker locker(&m_stateMutex);
+  return m_evalFailureCount;
+}
+
+int XtbEngine::elevatedRetryCount() const
+{
+  QMutexLocker locker(&m_stateMutex);
+  return m_elevatedRetryCount;
 }
 
 bool XtbEngine::takeLatestCoords(std::vector<double>& out)
@@ -667,6 +716,10 @@ double XtbEngine::evaluateOnce(const std::vector<double>& coords,
     // leaves the environment in an error state; the diagnostic is surfaced and
     // the tick is treated as failed.
     if (XtbApi::xtb_checkEnvironment()(m_env) != 0) {
+      // Design D2: the singlepoint failed. Record it in the funnel whether or
+      // not the same-tick elevated retry recovers it — a retry-recovered
+      // failure is no longer invisible to containment.
+      recordEvaluationFailure();
       // Design D8 drag-phase containment refinement: the tether dynamics can
       // visit legitimate but SCF-awkward geometries within a drag (for
       // example a quasi-linear small molecule the tethers straighten). Before
@@ -679,9 +732,22 @@ double XtbEngine::evaluateOnce(const std::vector<double>& coords,
       // the D2 topology re-establishment. During an active drag only; a retry
       // that also fails (or a non-drag failure) takes the D4 containment latch
       // unchanged.
-      if (di >= 0 && maxIter < kXtbReleaseMaxIter) {
+      // Design D3: the elevated retry is bounded to at most one per worker
+      // pass (tick). The run loop clears m_retryUsedThisPass at the top of each
+      // pass, so only the first failed evaluation of a tick pays the recreate
+      // cycle; later failures in the same tick (additional line-search trials,
+      // or further L-BFGS steps in a multi-step drag catch-up) report directly
+      // instead of re-paying ~1.5 s each.
+      bool retryRan = false;
+      if (di >= 0 && maxIter < kXtbReleaseMaxIter && !m_retryUsedThisPass) {
+        m_retryUsedThisPass = true;
         destroyObjects();
         if (createObjects() && loadMethod()) {
+          retryRan = true;
+          {
+            QMutexLocker locker(&m_stateMutex);
+            ++m_elevatedRetryCount;
+          }
           XtbApi::xtb_setAccuracy()(m_env, m_calc, kXtbDefaultAccuracy);
           XtbApi::xtb_setMaxIter()(m_env, m_calc, kXtbReleaseMaxIter);
           XtbApi::xtb_updateMolecule()(m_env, m_mol, pinned.data(), nullptr);
@@ -689,6 +755,12 @@ double XtbEngine::evaluateOnce(const std::vector<double>& coords,
         }
       }
       if (XtbApi::xtb_checkEnvironment()(m_env) != 0) {
+        // Design D2: the retry (a second singlepoint) also failed; a non-drag
+        // failure (no retry) was already counted once above. Count the retry
+        // failure so every failed singlepoint is accounted for.
+        if (retryRan) {
+          recordEvaluationFailure();
+        }
         int bufsize = kErrorBufferSize;
         char buffer[kErrorBufferSize];
         XtbApi::xtb_getError()(m_env, buffer, &bufsize);
@@ -763,6 +835,9 @@ double XtbEngine::evaluateOnce(const std::vector<double>& coords,
     if (!finite) {
       const QString reason =
         QStringLiteral("xTB evaluation returned non-finite results");
+      // Design D2: a non-finite result is a failed singlepoint; record it in
+      // the funnel.
+      recordEvaluationFailure();
       // Design D9 (deferred-latch): a non-finite result during an active drag
       // defers the latch exactly like an SCF failure (see above); the tick
       // loop counts consecutive failed ticks.
@@ -983,6 +1058,76 @@ void XtbEngine::deleteObjectsOnWorker()
 bool XtbEngine::isEvaluationFailedLocked() const
 {
   return m_evalFailed;
+}
+
+void XtbEngine::recordEvaluationFailure()
+{
+  // Design D2: every failed singlepoint is recorded in the funnel, whether the
+  // caller is the baseline, an Armijo trial, or the fallback — and whether or
+  // not the same-tick elevated retry recovers it. Retry-recovered failures are
+  // no longer invisible to containment. The signal lets the tool repaint the
+  // HUD count; the count itself is read via evaluationFailureCount(). Emitted
+  // on the worker thread (queued to the GUI), so the emit happens outside the
+  // mutex.
+  int count = 0;
+  {
+    QMutexLocker locker(&m_stateMutex);
+    count = ++m_evalFailureCount;
+  }
+  // The per-pass tally feeds the deferred containment latch: a retry-recovered
+  // failure returns finite energy and never reaches a NaN check, so the latch
+  // must observe the funnel's per-pass count instead.
+  ++m_passEvalFailures;
+  emit evaluationFailureCountChanged(count);
+}
+
+bool XtbEngine::applyDeferredLatch(QString& surfaceReason)
+{
+  // Design D2: the deferred containment latch observes the funnel's per-pass
+  // failed-evaluation tally (m_passEvalFailures), not only a NaN test. A
+  // retry-recovered failure returns finite energy and never reaches a NaN
+  // check, but it must count and advance the latch exactly as an unrecovered
+  // failure does. The reset is tick-granular: a pass with zero failed
+  // evaluations resets the streak; a pointer-authored move already reset it
+  // in the drag-move detection block.
+  bool skipTick = false;
+  {
+    QMutexLocker locker(&m_stateMutex);
+    if (m_evalFailed) {
+      skipTick = true;
+    }
+    else if (m_passEvalFailures > 0) {
+      // Increment per failed evaluation (design D2), not per tick.
+      m_dragFailCount += m_passEvalFailures;
+      if (m_dragFailCount >= kXtbDragFailLatchThreshold) {
+        // Held long enough: engage the D4 latch with the recovery path.
+        m_evalFailed = true;
+        m_coordsValid = false;
+        m_evalFailureReason += QStringLiteral(
+          "; restart the session (Stop/Start) or edit the molecule to "
+          "re-establish it");
+        surfaceReason = m_evalFailureReason;
+        skipTick = true;
+      }
+      else if (std::isnan(m_energy)) {
+        // Deferred, unrecovered NaN: surface the raw diagnostic, keep
+        // evaluating, and publish nothing (no valid geometry to publish).
+        surfaceReason = m_evalFailureReason;
+        skipTick = true;
+      }
+      else {
+        // Deferred, retry-recovered finite result: the failure counts (done
+        // above) but the recovered geometry is valid, so the tick publishes it
+        // and the neighborhood keeps relaxing. No evaluationFailed signal —
+        // the failure was recovered, not latched.
+        skipTick = false;
+      }
+    }
+    else {
+      m_dragFailCount = 0;
+    }
+  }
+  return skipTick;
 }
 
 void XtbEngine::latchEvaluationFailure(const QString& reason)
@@ -1477,6 +1622,15 @@ void XtbEngine::run()
         break;
       }
       m_tickPending = false;
+      // Design D2: the per-pass failed-evaluation tally is reset at the top of
+      // each pass. The deferred containment latch counts failures per pass and
+      // resets on a zero-failure pass, so a retry-recovered failure in this
+      // pass is not lost.
+      m_passEvalFailures = 0;
+      // Design D3: clear the per-tick elevated-retry flag at the top of each
+      // pass, so a tick is allowed at most one elevated retry regardless of
+      // how many trial evaluations it runs.
+      m_retryUsedThisPass = false;
       // Test-only failure-injection seam (design D9d): if this tick's index is
       // in the test pattern, treat the tick as a failed evaluation without
       // touching the xTB library — set the non-finite path (NaN energy +
@@ -1688,17 +1842,22 @@ void XtbEngine::run()
 
     if (m_testInjectFail) {
       // Injected failure tick (design D9d): skip the real evaluation and route
-      // NaN into the deferred-latch / D4 containment machinery below. Mark the
-      // baseline done so the baseline block is skipped; the L-BFGS block below
-      // is likewise skipped (m_testInjectFail), leaving m_energy NaN for the
-      // deferred-latch to count.
+      // NaN into the deferred-latch / D4 containment machinery below. The
+      // baseline is NOT marked done: an injected failure at a baseline point
+      // (m_initialEvalDone false, e.g. a mid-stroke drawing geometry) must
+      // route through the baseline latch below, while a failure at an L-BFGS
+      // point (m_initialEvalDone true) routes through the L-BFGS latch. Both
+      // feed the same deferred containment latch via applyDeferredLatch.
       QMutexLocker locker(&m_stateMutex);
       m_energy = std::numeric_limits<double>::quiet_NaN();
       m_evalFailureReason = QStringLiteral("test-injected SCF failure");
       m_coordsValid = false;
-      m_initialEvalDone = true;
+      // Design D2: the injected tick is one failed evaluation, so it feeds the
+      // deferred containment latch through the same per-pass tally the funnel
+      // uses (the seam bypasses evaluateOnce).
+      m_passEvalFailures = 1;
     }
-    else if (!m_initialEvalDone) {
+    if (!m_initialEvalDone) {
       // First singlepoint: establish the energy/gradient baseline.
       // Design D5/D8: the projection is session-wide (every evaluated
       // geometry, drag or not), so the baseline is also projected onto the
@@ -1707,13 +1866,35 @@ void XtbEngine::run()
       // un-projected (O-H1 at 6.0 A in the water repro) and fails to converge
       // every tick — the deferred-latch surfaces the failure and the pull
       // appears to freeze the optimization.
-      projectBondGraph(m_coordsBohr);
-      m_energy = evaluateOnce(m_coordsBohr, m_grad);
-      // A failed baseline latches the phase idle-with-failure; the tick
-      // publishes nothing (evaluateOnce clears m_coordsValid) and the next
-      // loop iteration is skipped by the failure latch above.
-      if (std::isnan(m_energy)) {
-        continue;
+      if (!m_testInjectFail) {
+        projectBondGraph(m_coordsBohr);
+        m_energy = evaluateOnce(m_coordsBohr, m_grad);
+      }
+      // When m_testInjectFail is set, the seam block above already installed
+      // the NaN and per-pass tally; skip the projection and the real SCF and
+      // fall through to the baseline latch so an injected baseline failure is
+      // contained (design D2). Skipping the projection matters: it would
+      // mutate m_coordsBohr away from the live molecule, and the next pass's
+      // adoptExternalPositions would then treat it as an external edit and
+      // reset the phase (clearing the latch the injected failures just armed).
+      // Design D2/D9: a failed baseline must not be invisible. Before the
+      // December fix the bare NaN `continue` skipped the tick without counting,
+      // signaling, or latching, so a persistently failing baseline (for example
+      // a cold SCF at a transient mid-stroke drawing geometry) skipped forever.
+      // Route it through the deferred containment latch: an unrecovered NaN
+      // counts and surfaces (and latches after the threshold); a
+      // retry-recovered finite baseline counts but publishes the recovered
+      // geometry; a non-drag baseline already latched immediately in
+      // evaluateOnce (m_evalFailed set), so this skips the tick.
+      {
+        QString surfaceReason;
+        bool skipTick = applyDeferredLatch(surfaceReason);
+        if (skipTick) {
+          if (!surfaceReason.isEmpty()) {
+            emit evaluationFailed(surfaceReason);
+          }
+          continue;
+        }
       }
       m_evals = 1;
       m_gnorm = m_lbfgs.gradNorm(m_grad);
@@ -1792,41 +1973,23 @@ void XtbEngine::run()
     // Design D4/D9: a latched failure (non-drag, or a drag held past the
     // deferred-latch threshold) idles the phase; publish nothing and skip the
     // rest of this tick (the next loop iteration is skipped by the failure
-    // latch). A deferred drag failure (evaluateOnce returned NaN without
-    // latching) is surfaced, counted, and latched only when the drag has been
+    // latch). A deferred drag failure — an unrecovered NaN (evaluateOnce
+    // returned NaN without latching), or a retry-recovered failure whose
+    // singlepoint failed but recovered to a finite result — is counted toward
+    // the deferred containment latch, and latched only when the drag has been
     // held fixed on a genuinely unconvergeable geometry for the threshold
     // number of consecutive ticks — a moving or held-but-recoverable drag
-    // never latches from the pull alone (spec scenario). A successful tick
-    // resets the counter.
+    // never latches from the pull alone (spec scenario). A pass with zero
+    // failed evaluations resets the counter (tick-granular reset, design D2).
+    //
+    // The latch consults the funnel's per-pass failed-evaluation tally
+    // (m_passEvalFailures) rather than only a NaN check: a retry-recovered
+    // failure returns finite energy and never reaches a NaN test, but design
+    // D2 requires it to count and to advance the latch exactly as an
+    // unrecovered failure does.
     {
       QString surfaceReason;
-      bool skipTick = false;
-      {
-        QMutexLocker locker(&m_stateMutex);
-        if (m_evalFailed) {
-          skipTick = true;
-        }
-        else if (std::isnan(m_energy)) {
-          ++m_dragFailCount;
-          if (m_dragFailCount < kXtbDragFailLatchThreshold) {
-            // Deferred: surface the raw diagnostic, keep evaluating.
-            surfaceReason = m_evalFailureReason;
-          }
-          else {
-            // Held long enough: engage the D4 latch with the recovery path.
-            m_evalFailed = true;
-            m_coordsValid = false;
-            m_evalFailureReason += QStringLiteral(
-              "; restart the session (Stop/Start) or edit the molecule to "
-              "re-establish it");
-            surfaceReason = m_evalFailureReason;
-          }
-          skipTick = true;
-        }
-        else {
-          m_dragFailCount = 0;
-        }
-      }
+      bool skipTick = applyDeferredLatch(surfaceReason);
       if (skipTick) {
         if (!surfaceReason.isEmpty()) {
           emit evaluationFailed(surfaceReason);

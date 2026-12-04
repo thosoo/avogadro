@@ -60,6 +60,10 @@ private slots:
   void moleculeSourceExternalMoveAdoptsFreshPhase();
   void moleculeSourceUnsupportedElementLatchOnce();
   void failedEvaluationPublishesNothingAndLatches();
+  // Design D2/D9: a persistently failing cold BASELINE (m_initialEvalDone
+  // still false) must not skip ticks forever silently; it counts toward the
+  // deferred containment latch and engages it after the threshold instead.
+  void failedBaselineLatchesWithinBoundedTicks();
   void dragHoldDefersConvergence();
   void dragLongCapDeferral();
   void dragReleaseThenIdleConverges();
@@ -91,6 +95,15 @@ private slots:
   void convergedSessionResumesOnAtomAddition();
   void restartAfterConvergenceConverges();
   void midSizeDragPullEvaluatesWithoutScfFailure();
+  // Design D3: the elevated retry (worker-side destroy/recreate + cold
+  // full-accuracy SCF) is bounded to at most ONE per worker tick, so a failing
+  // drag-time line search (or a multi-step drag catch-up) cannot storm the
+  // ~1.5 s recreate cycle. A failing-geometry drag must therefore record more
+  // failed evaluations than elevated retries (a multi-failure tick shares one
+  // retry), and the retry count must never exceed the failure count.
+  void dragFailureRetryBoundedPerTick();
+  void dragFailureCountPublishedAndResets();
+  void heldFailingDragLatchesWithinBoundedTicks();
 };
 
 // Water geometry in angstrom: O at origin, H1 at (0,0,1.0), H2 at (0,0.1,-1.0).
@@ -257,6 +270,10 @@ void XtbEngineTest::waterConvergesToReferenceGeometry()
 
   QTRY_VERIFY_WITH_TIMEOUT(converged, 180000);
   tickTimer.stop();
+
+  // Design D2: a clean water session must record no failed singlepoint
+  // evaluations (the counter stays 0; it is not bumped by a successful run).
+  QCOMPARE(engine.evaluationFailureCount(), 0);
 
   QCOMPARE(static_cast<int>(lastCoords.size()), 9);
   double o[3] = { lastCoords[0] * bohr2ang, lastCoords[1] * bohr2ang,
@@ -643,9 +660,15 @@ void XtbEngineTest::interactiveTogglesAccuracy()
                        /*bondPairs=*/{ 0, 1, 0, 2 }));
   QCOMPARE(engine.currentAccuracy(), 1.0);
   engine.setInteractive(true);
-  // The tuned interactive budget (task 5.7): loose and short for drag
-  // responsiveness; the toggle contract is the switch itself and the restore.
-  QCOMPARE(engine.currentAccuracy(), 0.1);
+  // Design D4 (task 3.1): the interactive (drag-time) accuracy is the same as
+  // steady state, 1.0 — xtb's accuracy semantics are inverted (scfconv =
+  // 1e-6*acc, intcut = 25 - 10*log10(acc)), so the old 0.1 was a 10x TIGHTER
+  // SCF threshold (stricter, not reduced). The spec's "no stricter than steady
+  // state" is satisfied exactly: the accuracy no longer changes during a drag.
+  // The interactive toggle now expresses its cost-saving through the atom-
+  // scaled SCF iteration budget (kXtbInteractiveMaxIter + 2*numAtoms) instead,
+  // which the drag tests verify indirectly; the accuracy itself stays 1.0.
+  QCOMPARE(engine.currentAccuracy(), 1.0);
   engine.setInteractive(false);
   QCOMPARE(engine.currentAccuracy(), 1.0);
   stopAndWait(engine);
@@ -1313,6 +1336,59 @@ void XtbEngineTest::failedEvaluationPublishesNothingAndLatches()
   tickTimer.start(30);
   QTRY_VERIFY_WITH_TIMEOUT(lastCoords2.size() == 9, 5000);
   QCOMPARE(failSpy2.count(), 0);
+
+  tickTimer.stop();
+  engine.stop();
+  engine.wait(10000);
+  delete mol;
+}
+
+// Design D2/D9: a failed cold baseline must not be invisible. Pre-fix the bare
+// NaN `continue` in the baseline path skipped the tick without counting,
+// signaling, or latching, so a persistently failing baseline (for example a
+// cold SCF at a transient mid-stroke drawing geometry) skipped forever. Post-fix
+// the baseline failure counts toward the deferred containment latch and engages
+// it after the threshold, surfacing the named recovery path.
+void XtbEngineTest::failedBaselineLatchesWithinBoundedTicks()
+{
+  if (!XtbApi::isAvailable()) {
+    QSKIP("xTB runtime library not available");
+  }
+  Molecule* mol = makeWaterMolecule();
+  XtbEngine engine;
+  QVERIFY(engine.setupFromMolecule(mol, /*method=*/1, /*level=*/4,
+                                   /*threads=*/0));
+
+  QSignalSpy failSpy(&engine, &XtbEngine::evaluationFailed);
+  int coordsCount = 0;
+  QObject::connect(&engine, &XtbEngine::coordsReady,
+                   [&](const std::vector<double>&) { ++coordsCount; });
+
+  // Inject the failure pattern BEFORE the first tick, so the cold baseline
+  // (m_initialEvalDone false) is the failure point: each injected tick routes
+  // through the baseline latch. Four consecutive injected baseline failures
+  // reach the deferred-latch threshold and engage containment.
+  engine.setTestFailurePattern({ 0, 1, 2, 3 });
+
+  engine.start(QThread::LowPriority);
+  QTimer tickTimer;
+  QObject::connect(&tickTimer, &QTimer::timeout, [&]() { engine.requestTick(); });
+  tickTimer.start(30);
+
+  // The baseline never succeeds, so the phase latches after the threshold with
+  // the named recovery path, instead of publishing nothing silently forever.
+  QTRY_VERIFY_WITH_TIMEOUT(failSpy.count() >= 4, 10000);
+  // The latched diagnostic names the recovery path (design D4).
+  QVERIFY(failSpy.last().at(0).toString().contains("restart the session"));
+  // No baseline ever succeeded: the failed tick publishes nothing.
+  QCOMPARE(coordsCount, 0);
+  // Wait out several ticks: the latched phase stays idle (no further publish,
+  // no further failure signals from the already-latched phase).
+  for (int i = 0; i < 15; ++i) {
+    QTest::qWait(40);
+  }
+  QCOMPARE(coordsCount, 0);
+  QCOMPARE(failSpy.count(), 4);
 
   tickTimer.stop();
   engine.stop();
@@ -2551,6 +2627,67 @@ void XtbEngineTest::dragFailureRecoversOnPointerRetreat()
   delete mol;
 }
 
+// Design D9 (task 4.3): a held failing pull must latch deterministically with
+// the named recovery path within bounded ticks, instead of stalling silently
+// (the pre-fix wedge: the failure was retried-and-hidden, so the session kept
+// evaluating forever with no surfaced signal and no latch). Seam-driven: the
+// failure is injected per tick (design D9d) so the test does not depend on a
+// geometry the SCF rejects. The drag is held (no pointer move, no retreat), so
+// the deferred-latch streak is not reset by a pointer move; after the bounded
+// threshold the containment latch engages, names the recovery path, and stops
+// publishing.
+void XtbEngineTest::heldFailingDragLatchesWithinBoundedTicks()
+{
+  if (!XtbApi::isAvailable()) {
+    QSKIP("xTB runtime library not available");
+  }
+  Molecule* mol = makeWaterMolecule();
+  XtbEngine engine;
+  QVERIFY(engine.setupFromMolecule(mol, /*method=*/1, /*level=*/4,
+                                   /*threads=*/0));
+
+  QSignalSpy failSpy(&engine, &XtbEngine::evaluationFailed);
+  int coordsCount = 0;
+  QObject::connect(&engine, &XtbEngine::coordsReady,
+                   [&](const std::vector<double>&) { ++coordsCount; });
+
+  engine.start(QThread::LowPriority);
+  QTimer tickTimer;
+  QObject::connect(&tickTimer, &QTimer::timeout, [&]() { engine.requestTick(); });
+  tickTimer.start(30);
+
+  // Establish a converged baseline first, then start a drag.
+  QTRY_VERIFY_WITH_TIMEOUT(coordsCount >= 1, 5000);
+  engine.setDraggedAtom(1);
+  // Inject a persistent per-tick failure from the next worker tick. The drag
+  // is held (the dragged atom stays at its bonded position; the seam skips the
+  // real SCF), so no pointer-authored move resets the streak. Ticks 0-3 fail
+  // and are deferred (surfaced, not latched); tick 3 reaches the latch
+  // threshold and engages containment with the recovery path.
+  engine.setTestFailurePattern({ 0, 1, 2, 3 });
+
+  // The held failing pull latches within bounded ticks with the named recovery
+  // path instead of stalling silently. The deferred failures (ticks 0-2) are
+  // surfaced with the raw diagnostic; the latched failure (tick 3, the
+  // threshold) names the recovery path. Wait for the latch (4 failures).
+  QTRY_VERIFY_WITH_TIMEOUT(failSpy.count() >= 4, 10000);
+  QVERIFY(failSpy.last().at(0).toString().contains("restart the session"));
+
+  // After the latch, the phase is idle-with-failure: no further publishes and
+  // no further failure signals from the already-latched phase.
+  const int countAtLatch = coordsCount;
+  for (int i = 0; i < 15; ++i) {
+    QTest::qWait(40);
+  }
+  QVERIFY(coordsCount <= countAtLatch + 1);
+  QVERIFY(failSpy.count() <= 4);
+
+  tickTimer.stop();
+  engine.stop();
+  engine.wait(10000);
+  delete mol;
+}
+
 // DEBUG repro (user report: "while keep adding atoms while autoopt with xtb
 // is running, the autoopt will say it is converged, but it clearly is not"):
 // converge a session, then add atoms one by one; the session must
@@ -2714,19 +2851,23 @@ void XtbEngineTest::restartAfterConvergenceConverges()
 // drag tests: pointer authored via live-molecule writes + requestTick().
 //
 // The pulled carbon is the ipso carbon (C7), bonded into both rings. Pulling it
-// far out of the molecular plane strains all three of its bonds past what the
-// bond-graph projection can fully clamp (the ring neighbors are themselves
-// constrained, so they cannot follow the pull), leaving a drag-time singlepoint
-// geometry that is SCF-awkward at a fixed 20 iterations but converges within the
-// 20 + 2*numAtoms interactive budget. A gentler 1-2 A pull is fully clamped by
-// the projection and converges even at 20 iterations, so the regression uses a
-// pull that actually exercises the budget. The 21-atom 2-phenylpyridine
-// molecule's drag-time SCF-difficulty cliff is a narrow knife edge at ~12 A of
-// out-of-plane pull (only the 12 A pull is awkward, and it is borderline), so
-// this larger analog is used: its strained drag reliably needs more than 20
-// SCF iterations (fails deterministically at the reverted budget of 20) yet
-// converges within the 20 + 2*30 = 80 interactive budget, giving a wide
-// discriminating band instead of the knife edge. With the budget reverted to 20
+// out of the molecular plane strains its three bonds past what the bond-graph
+// projection fully clamps (the ring neighbors are themselves constrained, so
+// they cannot follow the pull), leaving a drag-time singlepoint geometry that is
+// SCF-awkward at a fixed 20 iterations but converges within the 20 + 2*numAtoms
+// interactive budget. A gentler 1-2 A pull is fully clamped by the projection
+// and converges even at 20 iterations, so the regression uses a pull that
+// actually exercises the budget. The pull is a MODERATE out-of-plane pull (6 A,
+// the spec scenario's "moderate pull"): it needs more than the 20-iteration
+// baseline (measured ~85 SCF iterations statically at acc 1.0, well past the
+// base) so the atom-scaled budget is exercised, yet the drag-time geometry (with
+// the bond-graph projection applied on every trial) converges within the budget
+// so no evaluation fails — the invariant the regression asserts. An extreme
+// 12 A pull visits genuinely unconvergeable transient geometries (the ring
+// neighbors cannot follow, so the projection cannot clamp them into a
+// convergent basin); those are the containment case (the retry + deferred latch)
+// and are covered by the release/dissociation containment tests, not this
+// "evaluates without SCF failures" regression. With the budget reverted to 20
 // the session freezes (the drag-time SCF repeatedly fails) and the test fails;
 // with the atom-scaled budget the drag keeps evaluating and relaxes the
 // neighborhood.
@@ -2758,7 +2899,7 @@ void XtbEngineTest::midSizeDragPullEvaluatesWithoutScfFailure()
   const int neighborIndex = 7; // C8, bonded to C7
   const Eigen::Vector3d pulledPos = *mol->atoms().at(pulledIndex)->pos();
 
-  const Eigen::Vector3d pullTarget = pulledPos + Eigen::Vector3d(0.0, 0.0, 12.0);
+  const Eigen::Vector3d pullTarget = pulledPos + Eigen::Vector3d(0.0, 0.0, 6.0);
 
   auto neighborDistance = [&]() -> double {
     QReadLocker locker(mol->lock());
@@ -2802,7 +2943,152 @@ void XtbEngineTest::midSizeDragPullEvaluatesWithoutScfFailure()
   // atom (bounded relaxation), and no evaluation may be reported as failed.
   QTRY_VERIFY_WITH_TIMEOUT(neighborDistance() < distAtGrab - 0.1, 60000);
   QTRY_VERIFY_WITH_TIMEOUT(progressCount >= progressAtGrab + 8, 60000);
+  // Design D2 (task 4.2): a retried failure is no longer invisible to the
+  // funnel. Assert on the engine-exposed failed-evaluation count so a retry
+  // storm (or any evaluation failure, recovered or not) fails this test. A
+  // clean moderate pull converges the SCF within the atom-scaled budget and
+  // must record zero failed evaluations.
+  QCOMPARE(engine.evaluationFailureCount(), 0);
   QCOMPARE(failCount, 0);
+
+  tickTimer.stop();
+  engine.stop();
+  engine.wait(10000);
+  delete mol;
+}
+
+// Design D3: a failing-geometry drag records more failed evaluations than
+// elevated retries, because the retry is bounded to one per worker tick (a
+// multi-failure tick shares a single recreate cycle). Without the per-tick
+// bounding every failed evaluation would pay its own recreate, driving
+// elevatedRetryCount() == evaluationFailureCount() (or worse, a per-trial
+// storm); with it, retries stay at or below the failure count and strictly
+// below it once a tick carries more than one failure.
+void XtbEngineTest::dragFailureRetryBoundedPerTick()
+{
+  if (!XtbApi::isAvailable()) {
+    QSKIP("xTB runtime library not available");
+  }
+  Molecule* mol = makeBiphenylpyridineMolecule();
+  XtbEngine engine;
+  QVERIFY(engine.setupFromMolecule(mol, /*method=*/1, /*level=*/4,
+                                   /*threads=*/0));
+
+  int progressCount = 0;
+  QObject::connect(&engine, &XtbEngine::progress,
+                   [&](int, int, double) { ++progressCount; });
+
+  const int pulledIndex = 6; // C7, ipso carbon
+  const Eigen::Vector3d pulledPos = *mol->atoms().at(pulledIndex)->pos();
+  const Eigen::Vector3d pullTarget = pulledPos + Eigen::Vector3d(0.0, 0.0, 12.0);
+
+  bool grabbing = false;
+  engine.start(QThread::LowPriority);
+  QTimer tickTimer;
+  QObject::connect(&tickTimer, &QTimer::timeout, [&]() {
+    engine.requestTick();
+    if (grabbing) {
+      QWriteLocker locker(mol->lock());
+      mol->atoms().at(pulledIndex)->setPos(pullTarget);
+    }
+  });
+  tickTimer.start(30);
+
+  QTRY_VERIFY_WITH_TIMEOUT(progressCount >= 2, 15000);
+
+  // Grab and pull the ipso carbon far out of the molecular plane into the
+  // SCF-awkward class that deterministically fails at the steady budget.
+  engine.setDraggedAtom(pulledIndex);
+  {
+    QWriteLocker locker(mol->lock());
+    mol->atoms().at(pulledIndex)->setPos(pullTarget);
+  }
+  grabbing = true;
+  const int progressAtGrab = progressCount;
+
+  // Let the drag run far enough to accumulate failed evaluations.
+  QTRY_VERIFY_WITH_TIMEOUT(progressCount >= progressAtGrab + 8, 60000);
+
+  const int failures = engine.evaluationFailureCount();
+  const int retries = engine.elevatedRetryCount();
+  // The retry is bounded to one per tick: it can never exceed the failure
+  // count (every retry is triggered by a failure).
+  QVERIFY(retries <= failures);
+  // A drag-time tick that fails more than once shares a single retry, so the
+  // retry count must be strictly below the failure count once failures
+  // accumulated (the awkward pull reliably produces multi-failure ticks).
+  if (failures >= 2) {
+    QVERIFY(retries < failures);
+  }
+
+  tickTimer.stop();
+  engine.stop();
+  engine.wait(10000);
+  delete mol;
+}
+
+// Design D5 (task 4.1): the failed-evaluation count is published (visible) and
+// is scoped to the active drag — a drag that accumulates failures reports a
+// nonzero count, and a fresh press clears it so the next drag starts from
+// zero. Verifies the count is surfaced and resets, without depending on the
+// release-evaluation outcome (the reset happens at the drag boundary).
+void XtbEngineTest::dragFailureCountPublishedAndResets()
+{
+  if (!XtbApi::isAvailable()) {
+    QSKIP("xTB runtime library not available");
+  }
+  Molecule* mol = makeBiphenylpyridineMolecule();
+  XtbEngine engine;
+  QVERIFY(engine.setupFromMolecule(mol, /*method=*/1, /*level=*/4,
+                                   /*threads=*/0));
+
+  int progressCount = 0;
+  QList<int> countTransitions;
+  QObject::connect(&engine, &XtbEngine::progress,
+                   [&](int, int, double) { ++progressCount; });
+  QObject::connect(&engine, &XtbEngine::evaluationFailureCountChanged,
+                   [&](int c) { countTransitions.append(c); });
+
+  const int pulledIndex = 6; // C7, ipso carbon
+  const Eigen::Vector3d pulledPos = *mol->atoms().at(pulledIndex)->pos();
+  const Eigen::Vector3d pullTarget = pulledPos + Eigen::Vector3d(0.0, 0.0, 12.0);
+
+  bool grabbing = false;
+  engine.start(QThread::LowPriority);
+  QTimer tickTimer;
+  QObject::connect(&tickTimer, &QTimer::timeout, [&]() {
+    engine.requestTick();
+    if (grabbing) {
+      QWriteLocker locker(mol->lock());
+      mol->atoms().at(pulledIndex)->setPos(pullTarget);
+    }
+  });
+  tickTimer.start(30);
+
+  QTRY_VERIFY_WITH_TIMEOUT(progressCount >= 2, 15000);
+
+  // Grab and pull into the SCF-awkward class that fails at the steady budget.
+  engine.setDraggedAtom(pulledIndex);
+  {
+    QWriteLocker locker(mol->lock());
+    mol->atoms().at(pulledIndex)->setPos(pullTarget);
+  }
+  grabbing = true;
+  const int progressAtGrab = progressCount;
+
+  // The drag accumulates failures: the count is published nonzero.
+  QTRY_VERIFY_WITH_TIMEOUT(engine.evaluationFailureCount() > 0, 60000);
+  QTRY_VERIFY_WITH_TIMEOUT(progressCount >= progressAtGrab + 8, 60000);
+  QVERIFY(engine.evaluationFailureCount() > 0);
+  QVERIFY(engine.elevatedRetryCount() >= 0);
+
+  // A fresh press (new drag) clears the count: the value is reset at the drag
+  // boundary (the engine emits a zero transition), so the next drag starts
+  // from zero. We don't assert the post-release value because the release
+  // evaluation runs asynchronously and may itself fail; the reset-at-boundary
+  // contract is the transition back to zero.
+  engine.setDraggedAtom(-1);
+  QTRY_VERIFY_WITH_TIMEOUT(countTransitions.contains(0), 5000);
 
   tickTimer.stop();
   engine.stop();

@@ -64,7 +64,7 @@ namespace Avogadro {
   m_settingsWidget(0), m_selectedPrimitivesCenter(Eigen::Vector3d::Zero()),
   m_forceField(0), m_thread(0),
   m_xtbEngine(0), m_xtbTimerId(0), m_xtbEnergyHartree(0.0), m_xtbMethod(-1),
-  m_xtbSetupFailedReason(), m_xtbConverged(false),
+  m_xtbSetupFailedReason(), m_xtbConverged(false), m_xtbEvalFailureCount(0),
   m_forceFieldList(), m_comboFF(0), m_comboAlgorithm(0),
   m_stepsSpinBox(0), m_comboEngine(0), m_comboLevel(0), m_threadsSpinBox(0),
   m_labelFF(0), m_labelAlg(0), m_labelLevel(0), m_labelThreads(0),
@@ -109,6 +109,8 @@ namespace Avogadro {
             SLOT(handleXtbSetupFailed(QString)));
     connect(m_xtbEngine, SIGNAL(evaluationFailed(QString)), this,
             SLOT(handleXtbEvaluationFailed(QString)));
+    connect(m_xtbEngine, SIGNAL(evaluationFailureCountChanged(int)), this,
+            SLOT(handleXtbEvalFailureCountChanged(int)));
     connect(m_xtbEngine, SIGNAL(sessionReestablished(int)), this,
             SLOT(handleXtbSessionReestablished(int)));
     connect(m_thread, SIGNAL(setupDone()),    this, SLOT(setupDone()));
@@ -371,9 +373,18 @@ namespace Avogadro {
           // develops. Clears automatically at release or when the distance
           // returns within range (bondStrainText returns empty).
           if (m_clickedAtom && m_leftButtonPressed) {
+            // Design D5 (task 4.1): surface the drag-scoped failed-evaluation
+            // count while it is nonzero, scoped to the active drag like the
+            // bond-strain text (cleared when the drag resets the count). A
+            // retried failure is no longer invisible to the user: the HUD
+            // reports it even when the same-tick elevated retry recovered it.
+            if (m_xtbEvalFailureCount > 0) {
+              widget->painter()->drawText(labelPos + QPoint(0, 20),
+                tr("%n failed evaluation(s)", nullptr, m_xtbEvalFailureCount));
+            }
             QString strain = bondStrainText(widget->molecule(), m_clickedAtom);
             if (!strain.isEmpty())
-              widget->painter()->drawText(labelPos + QPoint(0, 20), strain);
+              widget->painter()->drawText(labelPos + QPoint(0, 40), strain);
           }
         }
       }
@@ -755,6 +766,16 @@ namespace Avogadro {
     // a topology edit (which re-establishes the session) clears it via
     // stopEngine() / the session-start reset in enable().
     m_xtbEvalFailedReason = reason;
+  }
+
+  void AutoOptTool::handleXtbEvalFailureCountChanged(int count)
+  {
+    // Design D5 (task 4.1): the engine publishes the drag-scoped failed-
+    // evaluation count so the HUD status line can show it while nonzero. The
+    // engine emits this on every recorded failure (worker thread, queued here)
+    // and on a drag release (count cleared to 0), so the HUD tracks the count
+    // and clears it when the drag resets.
+    m_xtbEvalFailureCount = count;
   }
 
   void AutoOptTool::handleXtbSessionReestablished(int /*atomCount*/)
