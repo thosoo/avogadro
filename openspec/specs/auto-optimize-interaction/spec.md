@@ -242,6 +242,28 @@ evaluation on subsequent ticks of the same phase; starting a new session (Stop
 and Start, or a live-molecule edit that re-establishes the session) is the
 recovery path.
 
+Containment SHALL observe every failed evaluation, not only the ones that reach
+the session latch:
+
+- An elevated-settings retry performed within the same tick (the existing
+  bounded recovery for drag-time failures) SHALL count the failure it recovers
+  the same as an unrecovered failure. A retry-recovered evaluation SHALL NOT be
+  invisible to containment.
+- The failed-evaluation count SHALL be visible in the on-screen status while it
+  is nonzero (scoped to the current drag where applicable) and SHALL feed the
+  same deferred containment latch as unrecovered failures: failures increment
+  the latch counter, successful evaluations reset it, and reaching the
+  threshold engages the latch deterministically.
+- A failed first (baseline) evaluation of a phase — for example at a transient
+  mid-stroke drawing geometry — SHALL count toward the same latch. The session
+  SHALL NOT skip ticks indefinitely on a persistently failing baseline without
+  engaging containment.
+- Elevated-retry work SHALL be bounded per tick: a tick SHALL perform at most
+  one elevated retry regardless of how many trial evaluations it runs, and a
+  line search SHALL stop at the first failed trial evaluation instead of
+  re-attempting the same failing geometry at further-shrunk steps within the
+  same step.
+
 #### Scenario: SCF failure mid-session
 - **WHEN** a self-consistent-field evaluation fails during a running session
   (for example, after dragging a bond apart into a dissociated geometry)
@@ -258,6 +280,28 @@ recovery path.
 - **WHEN** the user stops and starts a session after a contained evaluation
   failure (or an edit re-establishes the session)
 - **THEN** the new phase evaluates normally from the current molecule
+
+#### Scenario: Retry-recovered drag failure is counted and visible
+- **WHEN** a drag-time evaluation fails but the same-tick elevated retry
+  recovers it into a finite result
+- **THEN** the failure is counted (visible as a nonzero evaluation-failure
+  count in the on-screen status while it is nonzero), and repeated failures
+  advance the deferred containment latch exactly as unrecovered failures do
+
+#### Scenario: Failed baseline cannot skip forever
+- **WHEN** the baseline evaluation of a phase fails on consecutive ticks (for
+  example a cold baseline at a transient mid-stroke drawing geometry)
+- **THEN** the failures count toward the containment latch, the latch engages
+  after the bounded threshold with the recovery path named in the on-screen
+  status, and an edit that re-establishes the session clears it
+
+#### Scenario: Retry bounding is independent of line-search trials
+- **WHEN** a drag-time optimization step runs a line search in which trial
+  evaluations fail
+- **THEN** the line search stops at the first failed trial (no further shrunk
+  retries of the same failing geometry within that step), the tick performs at
+  most one elevated retry, and the tick's worst-case cost is bounded
+  independently of the line-search trial count
 
 ### Requirement: Coordinate write-back respects the active drag
 When an optimization tick publishes optimized coordinates back to the live molecule, the
@@ -468,10 +512,13 @@ within documented tolerances of the known gas-phase geometry.
 
 ### Requirement: Interactive performance adapts to interaction state
 During an xTB session, evaluation quality SHALL adapt to the user's interaction: while
-an atom is being dragged, the backend SHALL evaluate singlepoints at reduced accuracy
-with a bounded self-consistent-field iteration count that scales with the molecule's
-atom count, so the pulled structure relaxes responsively and drag-time evaluations on
-mid-size molecules converge instead of tripping the failed-evaluation containment
+an atom is being dragged, the backend SHALL evaluate singlepoints at an accuracy
+setting that is no stricter than the steady-state setting under the backend's own
+accuracy semantics (a stricter SCF convergence threshold or a heavier integral
+cutoff during drags is not a reduction), with a bounded self-consistent-field
+iteration count that scales with the molecule's atom count, so the pulled
+structure relaxes responsively and drag-time evaluations on mid-size molecules
+converge instead of tripping the failed-evaluation containment
 path; when the drag ends, the backend SHALL restore its full-quality accuracy
 and iteration settings before subsequent ticks. While a drag is in flight, the session
 SHALL NOT enter an idle state: neither the convergence idle (the convergence threshold
@@ -490,6 +537,13 @@ effect when a session starts. The GUI thread SHALL remain responsive — camera 
 and dragging stay fluid — throughout an xTB session, including sessions on molecules
 large enough that a single evaluation is slow.
 
+A held or moving pull SHALL NOT stall the worker for a duration that grows with
+the line-search trial count: a drag-time tick whose trial evaluations fail SHALL
+end its line search at the first failure, and its elevated-retry work SHALL be
+bounded to one attempt per tick (see the failed-evaluation containment
+requirement), so the worst-case per-tick stall stays bounded and the felt
+behavior is a brief hiccup, not a freeze.
+
 #### Scenario: Drag relaxes responsively, release restores quality
 - **WHEN** the user drags an atom in an xTB session on a mid-size molecule and then
   releases it
@@ -504,10 +558,12 @@ large enough that a single evaluation is slow.
   the strain on its bonds exceeds what the bond-graph projection can fully clamp
   (the ring neighbors are themselves constrained and cannot follow the pull),
   holding and moving the pointer there while the session ticks
-- **THEN** the drag-time evaluations converge the SCF within the atom-scaled
-  iteration budget: no evaluation is reported as failed, the neighborhood keeps
-  relaxing around the pull, and the failed-evaluation containment latch (deferred or
-  engaged) is not reached during the pull
+- **THEN** no singlepoint evaluation during the pull fails — whether or not a
+  same-tick retry recovers it (the on-screen evaluation-failure count stays
+  zero): drag-time evaluations converge the SCF within the atom-scaled
+  iteration budget, the neighborhood keeps relaxing around the pull, and the
+  failed-evaluation containment latch (deferred or engaged) is not reached
+  during the pull
 
 #### Scenario: Holding a stretched pull does not idle the session
 - **WHEN** the user grabs an atom in a running xTB session, pulls it to a stretched
@@ -562,6 +618,14 @@ large enough that a single evaluation is slow.
   the order of a second and the user rotates the camera during it
 - **THEN** rotation stays interactive and the display continues presenting (no blank
   frames, no input freeze), per the thread-confinement and rendering requirements
+
+#### Scenario: Failing trials end the step instead of stalling the tick
+- **WHEN** a drag-time line search encounters a trial evaluation whose SCF fails
+  while the pointer holds a hard pull on a mid-size molecule
+- **THEN** the step ends at that failure (the tick publishes no new coordinates for
+  the failed step), the failure is counted and visible per the containment
+  requirement, and the worker returns to its loop within a bounded time instead of
+  re-evaluating further shrunk trial geometries of the same step
 
 ### Requirement: Drag release re-baselines with an elevated first evaluation
 When a drag is released and the session starts a fresh optimization phase from the
